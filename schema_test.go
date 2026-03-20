@@ -385,6 +385,16 @@ func TestSchemaOf(t *testing.T) {
 }`,
 		},
 
+		// Test that explicit parquet tag name takes precedence over protobuf tag name
+		{
+			value: new(struct {
+				Key int64 `protobuf:"varint,1,opt,name=key,proto3" json:"key,omitempty" parquet:"Key"` // Index into string table
+			}),
+			print: `message {
+	required int64 Key (INT(64,true));
+}`,
+		},
+
 		// Test protobuf tags with nested structs
 		{
 			value: new(struct {
