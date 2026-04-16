@@ -268,21 +268,27 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 	offsetIndexes := make([]format.OffsetIndex, numColumnChunks)
 	indexBuffer := make([]byte, max(int(columnIndexLength), int(offsetIndexLength)))
 
-	if columnIndexOffset > 0 {
-		columnIndexData := indexBuffer[:columnIndexLength]
-
+	// When the reader implements MultiRangeReader and both indexes are present,
+	// fetch them in a single batched call to reduce round trips.
+	if mrr, ok := f.reader.(MultiRangeReader); ok && columnIndexOffset > 0 && offsetIndexOffset > 0 {
+		ranges := []ByteRange{
+			{Offset: columnIndexOffset, Length: columnIndexLength},
+			{Offset: offsetIndexOffset, Length: offsetIndexLength},
+		}
 		if cast, ok := f.reader.(interface{ SetColumnIndexSection(offset, length int64) }); ok {
 			cast.SetColumnIndexSection(columnIndexOffset, columnIndexLength)
 		}
-		if _, err := f.readAt(columnIndexData, columnIndexOffset); err != nil {
-			return nil, nil, fmt.Errorf("reading %d bytes column index at offset %d: %w", columnIndexLength, columnIndexOffset, err)
+		if cast, ok := f.reader.(interface{ SetOffsetIndexSection(offset, length int64) }); ok {
+			cast.SetOffsetIndexSection(offsetIndexOffset, offsetIndexLength)
 		}
+		data, err := readCoalesced(mrr, ranges, CoalesceConfig{})
+		if err != nil {
+			return nil, nil, fmt.Errorf("reading page index: %w", err)
+		}
+		columnIndexData := data[0]
+		offsetIndexData := data[1]
 
-		err := forEachColumnChunk(func(i, j int, c *format.ColumnChunk) error {
-			// Some parquet files are missing the column index on some columns.
-			//
-			// An example of this file is testdata/alltypes_tiny_pages_plain.parquet
-			// which was added in https://github.com/apache/parquet-testing/pull/24.
+		err = forEachColumnChunk(func(i, j int, c *format.ColumnChunk) error {
 			if c.ColumnIndexOffset > 0 {
 				offset := c.ColumnIndexOffset - columnIndexOffset
 				length := int64(c.ColumnIndexLength)
@@ -291,36 +297,74 @@ func (f *File) ReadPageIndex() ([]format.ColumnIndex, []format.OffsetIndex, erro
 					return fmt.Errorf("decoding column index: rowGroup=%d columnChunk=%d/%d: %w", i, j, numColumns, err)
 				}
 			}
-			return nil
-		})
-		if err != nil {
-			return nil, nil, err
-		}
-	}
-
-	if offsetIndexOffset > 0 {
-		offsetIndexData := indexBuffer[:offsetIndexLength]
-
-		if cast, ok := f.reader.(interface{ SetOffsetIndexSection(offset, length int64) }); ok {
-			cast.SetOffsetIndexSection(offsetIndexOffset, offsetIndexLength)
-		}
-		if _, err := f.readAt(offsetIndexData, offsetIndexOffset); err != nil {
-			return nil, nil, fmt.Errorf("reading %d bytes offset index at offset %d: %w", offsetIndexLength, offsetIndexOffset, err)
-		}
-
-		err := forEachColumnChunk(func(i, j int, c *format.ColumnChunk) error {
 			if c.OffsetIndexOffset > 0 {
 				offset := c.OffsetIndexOffset - offsetIndexOffset
 				length := int64(c.OffsetIndexLength)
 				buffer := offsetIndexData[offset : offset+length]
 				if err := thrift.Unmarshal(&f.protocol, buffer, &offsetIndexes[(i*numColumns)+j]); err != nil {
-					return fmt.Errorf("decoding column index: rowGroup=%d columnChunk=%d/%d: %w", i, j, numColumns, err)
+					return fmt.Errorf("decoding offset index: rowGroup=%d columnChunk=%d/%d: %w", i, j, numColumns, err)
 				}
 			}
 			return nil
 		})
 		if err != nil {
 			return nil, nil, err
+		}
+	} else {
+		if columnIndexOffset > 0 {
+			columnIndexData := indexBuffer[:columnIndexLength]
+
+			if cast, ok := f.reader.(interface{ SetColumnIndexSection(offset, length int64) }); ok {
+				cast.SetColumnIndexSection(columnIndexOffset, columnIndexLength)
+			}
+			if _, err := f.readAt(columnIndexData, columnIndexOffset); err != nil {
+				return nil, nil, fmt.Errorf("reading %d bytes column index at offset %d: %w", columnIndexLength, columnIndexOffset, err)
+			}
+
+			err := forEachColumnChunk(func(i, j int, c *format.ColumnChunk) error {
+				// Some parquet files are missing the column index on some columns.
+				//
+				// An example of this file is testdata/alltypes_tiny_pages_plain.parquet
+				// which was added in https://github.com/apache/parquet-testing/pull/24.
+				if c.ColumnIndexOffset > 0 {
+					offset := c.ColumnIndexOffset - columnIndexOffset
+					length := int64(c.ColumnIndexLength)
+					buffer := columnIndexData[offset : offset+length]
+					if err := thrift.Unmarshal(&f.protocol, buffer, &columnIndexes[(i*numColumns)+j]); err != nil {
+						return fmt.Errorf("decoding column index: rowGroup=%d columnChunk=%d/%d: %w", i, j, numColumns, err)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+
+		if offsetIndexOffset > 0 {
+			offsetIndexData := indexBuffer[:offsetIndexLength]
+
+			if cast, ok := f.reader.(interface{ SetOffsetIndexSection(offset, length int64) }); ok {
+				cast.SetOffsetIndexSection(offsetIndexOffset, offsetIndexLength)
+			}
+			if _, err := f.readAt(offsetIndexData, offsetIndexOffset); err != nil {
+				return nil, nil, fmt.Errorf("reading %d bytes offset index at offset %d: %w", offsetIndexLength, offsetIndexOffset, err)
+			}
+
+			err := forEachColumnChunk(func(i, j int, c *format.ColumnChunk) error {
+				if c.OffsetIndexOffset > 0 {
+					offset := c.OffsetIndexOffset - offsetIndexOffset
+					length := int64(c.OffsetIndexLength)
+					buffer := offsetIndexData[offset : offset+length]
+					if err := thrift.Unmarshal(&f.protocol, buffer, &offsetIndexes[(i*numColumns)+j]); err != nil {
+						return fmt.Errorf("decoding column index: rowGroup=%d columnChunk=%d/%d: %w", i, j, numColumns, err)
+					}
+				}
+				return nil
+			})
+			if err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 
@@ -475,9 +519,30 @@ func (g *FileRowGroup) ColumnChunks() []ColumnChunk { return g.columns }
 // SortingColumns returns the list of sorting columns in the row group.
 func (g *FileRowGroup) SortingColumns() []SortingColumn { return g.sorting }
 
+// compressedSize returns the total compressed size of all column chunks in the
+// row group. It prefers the row group metadata field, falling back to summing
+// individual column chunks when the metadata field is not set.
+func (g *FileRowGroup) compressedSize() int64 {
+	if s := g.rowGroup.TotalCompressedSize; s > 0 {
+		return s
+	}
+	var total int64
+	for i := range g.rowGroup.Columns {
+		total += g.rowGroup.Columns[i].MetaData.TotalCompressedSize
+	}
+	return total
+}
+
 // Rows returns a row reader for the row group.
 func (g *FileRowGroup) Rows() Rows {
 	rowGroup := RowGroup(g)
+	if g.file.config.BatchColumnReads {
+		if maxBytes := g.file.config.MaxPrefetchBytes; maxBytes <= 0 || g.compressedSize() <= maxBytes {
+			if prefetched, err := PrefetchRowGroup(g, nil); err == nil {
+				rowGroup = prefetched
+			}
+		}
+	}
 	if g.file.config.ReadMode == ReadModeAsync {
 		rowGroup = AsyncRowGroup(rowGroup)
 	}

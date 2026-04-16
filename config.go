@@ -105,6 +105,30 @@ type FileConfig struct {
 	ReadBufferSize       int
 	ReadMode             ReadMode
 	Schema               *Schema
+	// BatchColumnReads enables batched reading of column chunks within row
+	// groups. When enabled, all column chunks for a row group are prefetched
+	// into memory in a single batched read when Rows() is called. If the
+	// reader implements MultiRangeReader, nearby byte ranges are coalesced
+	// to minimize the number of requests.
+	//
+	// This trades memory for latency: the entire row group's compressed column
+	// data is held in memory at once, rather than being read page-by-page on
+	// demand. For a row group with 50 columns averaging 10MB compressed each,
+	// this means ~500MB resident. Use MaxPrefetchBytes to set an upper bound.
+	//
+	// This is most beneficial when the reader is backed by an object store
+	// (S3, GCS, Azure), where reducing the number of HTTP range requests
+	// significantly improves latency.
+	BatchColumnReads bool
+
+	// MaxPrefetchBytes is the maximum total compressed size of column chunks
+	// that will be prefetched when BatchColumnReads is enabled. If a row
+	// group's total compressed size exceeds this limit, prefetching is skipped
+	// and columns are read on demand as usual.
+	//
+	// A value of 0 means no limit (all row groups are prefetched).
+	// Default: 0 (no limit).
+	MaxPrefetchBytes int64
 }
 
 // DefaultFileConfig returns a new FileConfig value initialized with the
@@ -553,6 +577,34 @@ func FileReadMode(mode ReadMode) FileOption {
 // Defaults to 4096.
 func ReadBufferSize(size int) FileOption {
 	return fileOption(func(config *FileConfig) { config.ReadBufferSize = size })
+}
+
+// BatchColumnReads is a file configuration option that enables batched reading
+// of column chunks within row groups. When enabled, calling Rows() on a row
+// group prefetches all column chunk data into memory in a single batched read.
+//
+// If the reader implements MultiRangeReader, nearby byte ranges are coalesced
+// to minimize the number of requests, which is beneficial for object store
+// backends (S3, GCS, Azure).
+//
+// This trades memory for latency: the entire row group's compressed column data
+// is held in memory simultaneously. Use MaxPrefetchBytes to cap memory usage.
+//
+// Defaults to false.
+func BatchColumnReads(enabled bool) FileOption {
+	return fileOption(func(config *FileConfig) { config.BatchColumnReads = enabled })
+}
+
+// MaxPrefetchBytes is a file configuration option that sets an upper bound on
+// the total compressed size of column chunks that will be prefetched per row
+// group when BatchColumnReads is enabled. If a row group exceeds this limit,
+// prefetching is skipped and columns are read on demand.
+//
+// A value of 0 means no limit.
+//
+// Defaults to 0 (no limit).
+func MaxPrefetchBytes(n int64) FileOption {
+	return fileOption(func(config *FileConfig) { config.MaxPrefetchBytes = n })
 }
 
 // FileSchema is used to pass a known schema in while opening a Parquet file.
